@@ -1,0 +1,9 @@
+{
+  "name": "ykw3-gate",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "main": "gate.js",
+  "dependencies": {
+    "mongodb": "6.10.0"
+  }
+}

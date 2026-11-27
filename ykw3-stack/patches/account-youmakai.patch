@@ -1,0 +1,183 @@
+diff --git a/src/middleware/console-status-verification.ts b/src/middleware/console-status-verification.ts
+index 98e4344..f1b4aff 100644
+--- a/src/middleware/console-status-verification.ts
++++ b/src/middleware/console-status-verification.ts
+@@ -1,7 +1,7 @@
+ import crypto from 'node:crypto';
+ import xmlbuilder from 'xmlbuilder';
+ import { Device } from '@/models/device';
+-import { getValueFromHeaders } from '@/util';
++import { getValueFromHeaders, hashSerial } from '@/util';
+ import type express from 'express';
+ 
+ async function consoleStatusVerificationMiddleware(request: express.Request, response: express.Response, next: express.NextFunction): Promise<void> {
+@@ -94,7 +94,7 @@ async function consoleStatusVerificationMiddleware(request: express.Request, res
+ 	}
+ 
+ 	let device = await Device.findOne({
+-		serial: serialNumber
++		serial: hashSerial(serialNumber)
+ 	});
+ 
+ 	const certificateHash = crypto.createHash('sha256').update(request.certificate._certificate).digest('base64');
+@@ -130,13 +130,13 @@ async function consoleStatusVerificationMiddleware(request: express.Request, res
+ 		device = await Device.create({
+ 			model: 'wup',
+ 			device_id: deviceID,
+-			serial: serialNumber,
++			serial: hashSerial(serialNumber),
+ 			linked_pids: [],
+ 			certificate_hash: certificateHash
+ 		});
+ 	}
+ 
+-	if (device.serial !== serialNumber) {
++	if (device.serial !== hashSerial(serialNumber)) {
+ 		// TODO - Change this to a different error
+ 		response.status(400).send(xmlbuilder.create({
+ 			errors: {
+diff --git a/src/middleware/nasc.ts b/src/middleware/nasc.ts
+index 886f386..92baff4 100644
+--- a/src/middleware/nasc.ts
++++ b/src/middleware/nasc.ts
+@@ -1,7 +1,7 @@
+ import crypto from 'node:crypto';
+ import { Device } from '@/models/device';
+ import { NEXAccount } from '@/models/nex-account';
+-import { nascError, nintendoBase64Decode, generateLegacyUIDHMAC } from '@/util';
++import { nascError, nintendoBase64Decode, generateLegacyUIDHMAC, hashSerial } from '@/util';
+ import { connection as databaseConnection } from '@/database';
+ import NintendoCertificate from '@/nintendo-certificate';
+ import { isFailedUIDHMACRatelimited, recordFailedUIDHMAC } from '@/middleware/ratelimit';
+@@ -12,6 +12,12 @@ import type { NASCACRequestParams } from '@/types/services/nasc/ac-request-param
+ async function NASCMiddleware(request: express.Request, response: express.Response, next: express.NextFunction): Promise<void> {
+ 	const requestParams: NASCACRequestParams = request.body;
+ 
++	// * Youmakai: a field sent as a list or an object would fail further down
++	if (Object.values(request.body).some(value => typeof value !== 'string')) {
++		response.status(200).send(nascError('null').toString());
++		return;
++	}
++
+ 	if (!requestParams.action ||
+ 		!requestParams.fcdcert ||
+ 		!requestParams.csnum ||
+@@ -154,7 +160,7 @@ async function NASCMiddleware(request: express.Request, response: express.Respon
+ 			}
+ 		}
+ 
+-		if (device.serial !== serialNumber) {
++		if (device.serial !== hashSerial(serialNumber)) {
+ 			// * 150 is a custom error code
+ 			response.status(200).send(nascError('150').toString());
+ 			return;
+@@ -171,7 +177,7 @@ async function NASCMiddleware(request: express.Request, response: express.Respon
+ 	if (!device && pid) {
+ 		device = new Device({
+ 			model,
+-			serial: serialNumber,
++			serial: hashSerial(serialNumber),
+ 			environment,
+ 			mac_hash: macAddressHash,
+ 			fcdcert_hash: fcdcertHash,
+@@ -221,7 +227,7 @@ async function NASCMiddleware(request: express.Request, response: express.Respon
+ 				if (!device) {
+ 					device = new Device({
+ 						model,
+-						serial: serialNumber,
++						serial: hashSerial(serialNumber),
+ 						environment,
+ 						mac_hash: macAddressHash,
+ 						fcdcert_hash: fcdcertHash,
+diff --git a/src/nintendo-certificate.ts b/src/nintendo-certificate.ts
+index dd14ade..e3c80d8 100644
+--- a/src/nintendo-certificate.ts
++++ b/src/nintendo-certificate.ts
+@@ -105,7 +105,12 @@ class NintendoCertificate {
+ 				this._certificate = Buffer.from(certificate, 'base64');
+ 			}
+ 
+-			this._parseCertificateData();
++			// * Youmakai: a malformed certificate is an invalid one. Throwing here left the request unanswered
++			try {
++				this._parseCertificateData();
++			} catch {
++				this.valid = false;
++			}
+ 		}
+ 	}
+ 
+diff --git a/src/services/nasc/index.ts b/src/services/nasc/index.ts
+index 660005a..cd3301d 100644
+--- a/src/services/nasc/index.ts
++++ b/src/services/nasc/index.ts
+@@ -2,16 +2,26 @@
+ 
+ import express from 'express';
+ import NASCMiddleware from '@/middleware/nasc';
+-import { LOG_INFO, formatHostnames } from '@/logger';
++import { LOG_ERROR, LOG_INFO, formatHostnames } from '@/logger';
+ import ac from '@/services/nasc/routes/ac';
+ import { restrictHostnames } from '@/middleware/host-limit';
+ import { config } from '@/config-manager';
++import { nascError } from '@/util';
+ 
+ // * Router to handle the subdomain restriction
+ const nasc = express.Router();
+ 
+ LOG_INFO('[NASC] Importing middleware');
+-nasc.use(NASCMiddleware);
++// * Youmakai: Express doesn't catch a failed async handler, which would leave the console waiting
++nasc.use((request, response, next) => {
++	NASCMiddleware(request, response, next).catch((error: unknown) => {
++		LOG_ERROR(`[NASC] ${error}`);
++
++		if (!response.headersSent) {
++			response.status(200).send(nascError('null').toString());
++		}
++	});
++});
+ 
+ // * Setup routes
+ LOG_INFO('[NASC] Applying imported routes');
+diff --git a/src/services/nnas/routes/support.ts b/src/services/nnas/routes/support.ts
+index 0398810..67686b9 100644
+--- a/src/services/nnas/routes/support.ts
++++ b/src/services/nnas/routes/support.ts
+@@ -4,7 +4,7 @@ import xmlbuilder from 'xmlbuilder';
+ import moment from 'moment';
+ import { getPNIDByEmailAddress, getPNIDByPID } from '@/database';
+ import { Device } from '@/models/device';
+-import { sendEmailConfirmedEmail, sendConfirmationEmail, sendForgotPasswordEmail, sendEmailConfirmedParentalControlsEmail } from '@/util';
++import { sendEmailConfirmedEmail, sendConfirmationEmail, sendForgotPasswordEmail, sendEmailConfirmedParentalControlsEmail, hashSerial } from '@/util';
+ 
+ // * Middleware to ensure the input device is valid
+ // TODO - Make this available for more routes? This could be useful elsewhere
+@@ -19,7 +19,7 @@ async function validateDeviceIDMiddleware(request: express.Request, response: ex
+ 	// * cannot be changed, these checks will always be safe
+ 	const device = await Device.findOne({
+ 		device_id: Number(deviceID),
+-		serial: serial
++		serial: hashSerial(serial ?? '')
+ 	});
+ 
+ 	if (!device) {
+diff --git a/src/util.ts b/src/util.ts
+index 66d6067..1341b8e 100644
+--- a/src/util.ts
++++ b/src/util.ts
+@@ -130,6 +130,14 @@ export function nintendoPasswordHash(password: string, pid: number): string {
+ 	return crypto.createHash('sha256').update(unpacked).digest().toString('hex');
+ }
+ 
++// * Youmakai: console serial numbers are stored only as keyed hashes. They are short and follow a pattern,
++// * so a hash without a key could be reversed by trying them all
++export function hashSerial(serial: string): string {
++	const hmac = crypto.createHmac('sha256', config.uidhmac_key).update(`serial:${serial}`);
++
++	return `hmac:${hmac.digest('base64')}`;
++}
++
+ export function nintendoBase64Decode(encoded: string): Buffer {
+ 	encoded = encoded.replaceAll('.', '+').replaceAll('-', '/').replaceAll('*', '=');
+ 	return Buffer.from(encoded, 'base64');

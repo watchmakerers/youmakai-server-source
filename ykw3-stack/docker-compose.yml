@@ -1,0 +1,245 @@
+# Youmakai Network, standalone: its own accounts, friends server and NAT check. Yo-kai Watch 3 and Blasters 2.
+# Ports: see README.md.
+# Blasters 2 only starts with COMPOSE_PROFILES=ykwb2 (set it in .env once its constants are filled in).
+name: ykw3
+
+# Every service keeps at most 3 x 5 MB of logs; older lines (IPs, PIDs) are deleted as new ones come in.
+x-logging: &logging
+  logging:
+    driver: json-file
+    options: { max-size: "5m", max-file: "3" }
+
+services:
+  # Requires a password (MONGO_PASSWORD); see mongo-init/start.sh
+  mongo:
+    <<: *logging
+    image: mongo:8.0
+    restart: unless-stopped
+    user: "999:999" # the image's mongodb user, who owns /data/db
+    entrypoint: ["/mongo-init/start.sh"]
+    environment:
+      MONGO_PASSWORD: ${MONGO_PASSWORD}
+    volumes:
+      - mongo-data:/data/db
+      - ./mongo-init:/mongo-init:ro
+    networks: [back]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.runCommand({ ping: 1 }).ok"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  postgres:
+    <<: *logging
+    image: postgres:17-alpine
+    restart: unless-stopped
+    networks: [back]
+    environment:
+      POSTGRES_USER: ykw3
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ykw3
+    volumes: [postgres-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ykw3 -d ykw3"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # Each game server gets its own database (they'd otherwise share matchmaking tables). Creates missing ones, then exits.
+  postgres-init:
+    <<: *logging
+    image: postgres:17-alpine
+    restart: "no"
+    networks: [back]
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+    command:
+      - sh
+      - -c
+      - |
+        for db in ykwb2 friends; do
+          echo "SELECT 'CREATE DATABASE $$db' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '$$db')\gexec" | psql -h postgres -U ykw3 -d ykw3 || exit 1
+        done
+
+  # Pretendo account server, with patches/account-youmakai.patch: NASC logins + account gRPC (NEX passwords, token checks)
+  account:
+    <<: *logging
+    build: ./vendor/account
+    restart: unless-stopped
+    networks: [back]
+    depends_on:
+      mongo: { condition: service_healthy }
+    environment:
+      PN_ACT_CONFIG_HTTP_PORT: "7071"
+      PN_ACT_CONFIG_GRPC_PORT: "5000"
+      PN_ACT_CONFIG_MONGO_CONNECTION_STRING: mongodb://ykw3:${MONGO_PASSWORD}@mongo:27017/ykw3?directConnection=true
+      PN_ACT_CONFIG_DOMAINS_NASC: nasc.ykw3.lan
+      PN_ACT_CONFIG_DOMAINS_NNAS: account.ykw3.lan # act module (Youmakai patch set), relayed by the gate
+      PN_ACT_CONFIG_DOMAINS_LOCAL_CDN: cdn.ykw3.lan
+      PN_ACT_CONFIG_CDN_BASE_URL: http://cdn.ykw3.lan
+      PN_ACT_CONFIG_CDN_DISK_PATH: /home/node/app/cdn
+      PN_ACT_CONFIG_AES_KEY: ${ACCOUNT_AES_KEY}
+      PN_ACT_CONFIG_UIDHMAC_KEY: ${ACCOUNT_UIDHMAC_KEY}
+      PN_ACT_CONFIG_GRPC_MASTER_API_KEY_ACCOUNT: ${ACCOUNT_GRPC_API_KEY}
+      PN_ACT_CONFIG_GRPC_MASTER_API_KEY_API: ${ACCOUNT_GRPC_API_KEY_API}
+      PN_ACT_CONFIG_SERVER_ENVIRONMENT: prod
+
+  # Front door: console logins -> local account server; Clockwork registration and logins
+  gate:
+    <<: *logging
+    build: ./gate
+    restart: unless-stopped
+    networks: [front, back] # the only service nginx can reach
+    depends_on:
+      mongo: { condition: service_healthy }
+      account: { condition: service_started }
+    environment:
+      MONGO_URI: mongodb://ykw3:${MONGO_PASSWORD}@mongo:27017/ykw3?directConnection=true
+      GATE_LOCAL_URL: http://account:7071
+      GATE_LOCAL_HOST: nasc.ykw3.lan
+      GATE_ACCOUNT_HOST: account.ykw3.lan
+      # eShop service tokens for the homebrew eShop server; unset turns them off
+      ESHOP_SERVER_AES_KEY: ${ESHOP_SERVER_AES_KEY:-}
+      GATE_CLOCKWORK_KEY: ${CLOCKWORK_KEY:-}
+      GATE_CLOCKWORK_DAILY: ${CLOCKWORK_DAILY:-200}
+      PUBLIC_IP: ${PUBLIC_IP}
+      YKW3_AUTH_PORT: ${YKW3_AUTH_PORT}
+      YKW3_GAME_SERVER_ID: ${YKW3_GAME_SERVER_ID}
+      YKW3_TITLE_IDS: ${YKW3_TITLE_IDS}
+      YKW3_SERVER_AES_KEY: ${YKW3_SERVER_AES_KEY}
+      GATE_GAMES: YKW3=Yo-kai Watch 3;YKWB2=Yo-kai Watch Blasters 2;FRIENDS=Friends
+      FRIENDS_GAME_SERVER_ID: "00003200"
+      FRIENDS_TITLE_IDS: ${FRIENDS_TITLE_IDS:-0004013000003202}
+      FRIENDS_AUTH_PORT: ${FRIENDS_AUTH_PORT:-60010}
+      FRIENDS_SERVER_AES_KEY: ${FRIENDS_SERVER_AES_KEY:-}
+      YKWB2_AUTH_PORT: ${YKWB2_AUTH_PORT:-60002}
+      YKWB2_GAME_SERVER_ID: ${YKWB2_GAME_SERVER_ID:-}
+      YKWB2_TITLE_IDS: ${YKWB2_TITLE_IDS:-}
+      YKWB2_SERVER_AES_KEY: ${YKWB2_SERVER_AES_KEY:-}
+
+  friends:
+    <<: *logging
+    build: ./friends-stub
+    restart: unless-stopped
+    networks: [back]
+    depends_on:
+      mongo: { condition: service_healthy }
+    environment:
+      MONGO_URI: mongodb://ykw3:${MONGO_PASSWORD}@mongo:27017/ykw3?directConnection=true
+      MONGO_DB: ykw3
+      FRIENDS_GRPC_PORT: "5001"
+      FRIENDS_GRPC_API_KEY: ${FRIENDS_GRPC_API_KEY}
+
+  ykw3:
+    <<: *logging
+    build: ../yo-kai-watch-3
+    restart: unless-stopped
+    networks: [back]
+    depends_on:
+      postgres: { condition: service_healthy }
+      account: { condition: service_started }
+      friends: { condition: service_started }
+    environment:
+      PN_YKW3_POSTGRES_URI: postgres://ykw3:${POSTGRES_PASSWORD}@postgres/ykw3?sslmode=disable
+      PN_YKW3_AUTHENTICATION_SERVER_PORT: ${YKW3_AUTH_PORT}
+      PN_YKW3_SECURE_SERVER_HOST: ${PUBLIC_IP}
+      PN_YKW3_SECURE_SERVER_PORT: ${YKW3_SECURE_PORT}
+      PN_YKW3_ACCOUNT_GRPC_HOST: account
+      PN_YKW3_ACCOUNT_GRPC_PORT: "5000"
+      PN_YKW3_ACCOUNT_GRPC_API_KEY: ${ACCOUNT_GRPC_API_KEY}
+      PN_YKW3_FRIENDS_GRPC_HOST: friends
+      PN_YKW3_FRIENDS_GRPC_PORT: "5001"
+      PN_YKW3_FRIENDS_GRPC_API_KEY: ${FRIENDS_GRPC_API_KEY}
+    ports:
+      - "${YKW3_AUTH_PORT}:${YKW3_AUTH_PORT}/udp"
+      - "${YKW3_SECURE_PORT}:${YKW3_SECURE_PORT}/udp"
+
+  ykwb2:
+    <<: *logging
+    build: ../yo-kai-watch-blasters-2
+    profiles: [ykwb2]
+    restart: unless-stopped
+    networks: [back]
+    depends_on:
+      postgres-init: { condition: service_completed_successfully }
+      account: { condition: service_started }
+      friends: { condition: service_started }
+    environment:
+      PN_YKWB2_POSTGRES_URI: postgres://ykw3:${POSTGRES_PASSWORD}@postgres/ykwb2?sslmode=disable
+      PN_YKWB2_AUTHENTICATION_SERVER_PORT: ${YKWB2_AUTH_PORT:-60002}
+      PN_YKWB2_SECURE_SERVER_HOST: ${PUBLIC_IP}
+      PN_YKWB2_SECURE_SERVER_PORT: ${YKWB2_SECURE_PORT:-60003}
+      PN_YKWB2_ACCOUNT_GRPC_HOST: account
+      PN_YKWB2_ACCOUNT_GRPC_PORT: "5000"
+      PN_YKWB2_ACCOUNT_GRPC_API_KEY: ${ACCOUNT_GRPC_API_KEY}
+      PN_YKWB2_FRIENDS_GRPC_HOST: friends
+      PN_YKWB2_FRIENDS_GRPC_PORT: "5001"
+      PN_YKWB2_FRIENDS_GRPC_API_KEY: ${FRIENDS_GRPC_API_KEY}
+    ports:
+      - "${YKWB2_AUTH_PORT:-60002}:${YKWB2_AUTH_PORT:-60002}/udp"
+      - "${YKWB2_SECURE_PORT:-60003}:${YKWB2_SECURE_PORT:-60003}/udp"
+
+  # Youmakai Network's own friends server (the PretendoNetwork/friends software, vendor/friends + patches/). Consoles
+  # sign in to it before any game goes online.
+  friends-server:
+    <<: *logging
+    build: ./vendor/friends
+    restart: unless-stopped
+    networks: [back]
+    depends_on:
+      postgres-init: { condition: service_completed_successfully }
+      account: { condition: service_started }
+    environment:
+      PN_FRIENDS_CONFIG_POSTGRES_URI: postgres://ykw3:${POSTGRES_PASSWORD}@postgres/friends?sslmode=disable
+      PN_FRIENDS_CONFIG_POSTGRES_MAX_CONNECTIONS: "20"
+      PN_FRIENDS_CONFIG_GRPC_API_KEY: ${FRIENDS_GRPC_API_KEY}
+      PN_FRIENDS_CONFIG_GRPC_SERVER_PORT: "5002"
+      PN_FRIENDS_CONFIG_AUTHENTICATION_SERVER_PORT: ${FRIENDS_AUTH_PORT:-60010}
+      PN_FRIENDS_CONFIG_SECURE_SERVER_HOST: ${PUBLIC_IP}
+      PN_FRIENDS_CONFIG_SECURE_SERVER_PORT: ${FRIENDS_SECURE_PORT:-60011}
+      PN_FRIENDS_CONFIG_ACCOUNT_GRPC_HOST: account
+      PN_FRIENDS_CONFIG_ACCOUNT_GRPC_PORT: "5000"
+      PN_FRIENDS_CONFIG_ACCOUNT_GRPC_API_KEY: ${ACCOUNT_GRPC_API_KEY}
+      # must be the account server's uidhmac key: consoles get their uidhmac here and NASC checks it there
+      PN_FRIENDS_CONFIG_PID_HMAC_KEY: ${ACCOUNT_UIDHMAC_KEY}
+      PN_FRIENDS_CONFIG_MII_DECRYPT_KEY: ""
+    ports:
+      - "${FRIENDS_AUTH_PORT:-60010}:${FRIENDS_AUTH_PORT:-60010}/udp"
+      - "${FRIENDS_SECURE_PORT:-60011}:${FRIENDS_SECURE_PORT:-60011}/udp"
+
+  # NAT check server (the console probes its router with it before peer-to-peer play). Host networking so replies
+  # leave from the address the console sent to.
+  nncs:
+    <<: *logging
+    build: ./nncs
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      NNCS_BIND: ${NNCS_BIND:-0.0.0.0}
+      # A second address for the "different IP" probe, if the host has one
+      NNCS_ALT_IP: ${NNCS_ALT_IP:-}
+
+  # HTTPS with the old TLS versions/ciphers the 3DS needs
+  nginx:
+    <<: *logging
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    networks: [front] # faces the internet: can reach the gate and nothing else
+    depends_on: [gate]
+    volumes:
+      - ./nginx/nasc.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./nginx/certs:/etc/nginx/certs:ro
+    ports:
+      - "${NASC_PORT:-443}:443/tcp"
+
+# nginx is the only HTTPS service on the internet side and only shares `front` with the gate, so a compromised nginx
+# can't reach the databases or the account server. (`back` isn't internal: the game servers publish UDP ports.)
+networks:
+  front:
+  back:
+
+volumes:
+  mongo-data:
+  postgres-data:
